@@ -281,13 +281,16 @@ function passwordLogout(token) {
 function passwordAdminCall(token, action, p) {
   return safeBoundary_(() => {
     const session = passwordSession_(token);
-    const maps = properties_().getProperty("MEALS_PASSWORD_MAPS") === "true";
-    if (["addressSuggestions", "addressPreview", "verifyAddress", "optimize"].includes(action) &&
-        !maps)
-      fail_("API_DISABLED", "Automatic address and routing tools are disabled for username sign-in.");
+    const props = properties_();
+    const maps = props.getProperty("MEALS_PASSWORD_MAPS") === "true";
+    const addressTools = maps || props.getProperty("MEALS_PASSWORD_ADDRESS_TOOLS") === "true";
+    if (!addressTools && ["addressSuggestions", "addressPreview", "verifyAddress"].includes(action))
+      fail_("API_DISABLED", "Automatic address tools are disabled for username sign-in.");
+    if (!maps && action === "optimize")
+      fail_("API_DISABLED", "Automatic route optimization is disabled for username sign-in.");
     const result = adminDispatch_(action, p, { email: session.id, label: session.name,
       state: load_(), recheck: () => passwordSession_(token).id,
-      passwordMaps: maps });
+      addressTools });
     passwordSession_(token);
     return result;
   });

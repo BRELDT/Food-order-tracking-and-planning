@@ -1,6 +1,9 @@
+// Keep the October test event available for explicit historical review.
+const REPORTS_EXCLUDED_TEST_EVENT_FINGERPRINT_ = "b7debc814d2614abf85203d274f03b0b0abd2259868ed64794c35bbd68fb5acc";
+
 function reports_(s, p) {
   const events = s.EVENTS.filter(
-    (e) => (!p.eventId || e.EventID === p.eventId) &&
+    (e) => (p.eventId ? e.EventID === p.eventId : fingerprint_(e.EventID) !== REPORTS_EXCLUDED_TEST_EVENT_FINGERPRINT_) &&
       (!p.year || e.DeliveryDate.slice(0, 4) === String(p.year)),
   );
   const ids = new Set(events.map(e => e.EventID));

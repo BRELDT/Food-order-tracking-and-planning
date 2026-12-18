@@ -76,6 +76,8 @@
         <p id="integrityNotice" class="warning" role="status"></p>
         <nav class="tabs" aria-label="Admin sections">
           <button data-view="requestsView" aria-selected="true">Requests</button
+          ><button data-view="rejectedView" aria-selected="false">Rejected Requests</button
+          ><button data-view="archivedRecipientsView" aria-selected="false">Archived Recipients</button
           ><button data-view="routeView" aria-selected="false">
             Delivery Route</button
           ><button data-view="settingsView" aria-selected="false">
@@ -95,6 +97,31 @@
           ><button id="rejectSelected" class="danger">Reject Selected</button>
         </div>
         <div id="requestCards"></div>
+      </section>
+      <section id="rejectedView" hidden>
+        <h2>Rejected Requests</h2>
+        <div id="rejectedCards"></div>
+      </section>
+      <section id="archivedRecipientsView" hidden>
+        <h2>Archived Recipients</h2>
+        <div class="grid">
+          <div>
+            <label for="archiveCopySource">Archived event</label>
+            <select id="archiveCopySource"></select>
+          </div>
+          <div>
+            <label for="archiveCopyTarget">Destination event</label>
+            <select id="archiveCopyTarget"></select>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="archiveSelectAll" type="button" class="secondary" disabled>Select All Eligible</button>
+          <button id="archiveClear" type="button" class="secondary" disabled>Clear Selection</button>
+          <button id="archiveReview" type="button" disabled>Review Copy</button>
+        </div>
+        <p id="archiveTotals" role="status"></p>
+        <p id="archiveResult" role="status"></p>
+        <div id="archiveRecipientCards"></div>
       </section>
       <section id="routeView" hidden>
         <p class="print-verification-warning">Open the prepared delivery PDF to print the delivery sheet.</p>
@@ -191,6 +218,34 @@
         <div id="organizationReports"></div>
       </section>
     </main>
+    <dialog id="archiveConfirmDialog" aria-labelledby="archiveConfirmTitle">
+      <h2 id="archiveConfirmTitle">Confirm Recipient Copy</h2>
+      <p id="archiveConfirmTotals"></p>
+      <ul id="archiveConfirmWarnings"></ul>
+      <p id="archiveConfirmMessage" class="warning" role="status"></p>
+      <div class="actions">
+        <button id="archiveCancel" type="button" class="secondary" autofocus>Back to Selection</button>
+        <button id="archiveCopy" type="button">Confirm Copy</button>
+      </div>
+    </dialog>
+    <dialog id="deleteRejectedDialog" aria-labelledby="deleteRejectedTitle" aria-describedby="deleteRejectedWarning">
+      <form id="deleteRejectedForm">
+        <h2 id="deleteRejectedTitle">Delete this request permanently?</h2>
+        <p id="deleteRejectedWarning" class="warning">
+          This action cannot be undone. It removes only this recipient from active records. The original submission and its audit history are retained.
+        </p>
+        <p id="deleteRejectedSummary"></p>
+        <label>Type DELETE to confirm
+          <input id="deleteRejectedConfirmation" type="text" required
+            pattern="DELETE" autocomplete="off" spellcheck="false">
+        </label>
+        <p id="deleteRejectedMessage" class="warning" role="status"></p>
+        <div class="actions">
+          <button type="button" id="cancelDeleteRejected" class="secondary" autofocus>Cancel</button>
+          <button type="submit" id="confirmDeleteRejected" class="danger" disabled>Confirm Deletion</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="referralDialog">
       <div class="dialog-header">
         <h2 id="referralHeading">Referral</h2>

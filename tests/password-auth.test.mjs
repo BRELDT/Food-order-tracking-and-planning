@@ -83,6 +83,12 @@ test("signed-out account setup, event and referral writes, persistent session, r
   assert.equal(d.approvedMeals, 3);
   assert.equal(h.get("AUDITLOG").at(-1).Admin, "local:paramedic");
   assert.equal(ctx.passwordAdminCall(token, "optimize", {}).error.code, "API_DISABLED");
+  props.MEALS_ADDRESS_VALIDATION_ENABLED = "true";
+  props.MEALS_ADDRESS_API_KEY = "synthetic-key";
+  assert.equal(ok(ctx.passwordAdminCall(token, "addressConfig")).validation, false);
+  props.MEALS_PASSWORD_ADDRESS_TOOLS = "true";
+  assert.equal(ok(ctx.passwordAdminCall(token, "addressConfig")).validation, true);
+  assert.equal(ctx.passwordAdminCall(token, "optimize", {}).error.code, "API_DISABLED");
   assert.equal(JSON.parse(ctx.doGet({ parameter: { action: "events" } }).text).data.length, 0);
   assert.equal(h.public(payload(event.EventID)).error.code, "CLOSED");
 
@@ -116,7 +122,7 @@ test("every password RPC rejects before dispatch without a session, including fo
   const event = createEvent(h);
   const before = h.snapshot();
   const actions = [
-    "identity", "events", "dashboard", "route", "deliveryPdf", "reports", "publicFormLink",
+    "identity", "events", "archivedRecipients", "previewArchivedCopy", "copyArchivedRecipients", "dashboard", "route", "deliveryPdf", "reports", "publicFormLink",
     "addressConfig", "addressSuggestions", "addressPreview", "verifyAddress", "optimize",
     "createReferral", "submissionReceipt", "manualAddressReview", "saveEvent", "archive",
     "statuses", "editRecipient", "deleteRejectedRecipient", "reorder",

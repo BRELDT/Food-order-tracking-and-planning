@@ -3,7 +3,9 @@ function audit_(s, admin, action, type, id, oldValue, newValue) {
   // information or internal notes into a second long-lived record.
   const summary = value => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-    const keys = type === "Recipient"
+    const keys = type === "Archive Copy"
+      ? ["sourceEventId", "targetEventId", "copies", "fingerprint", "result"]
+      : type === "Recipient"
       ? ["ReferralID", "Status", "RejectionReason", "MealCount", "AddressStatus", "DuplicateFlag", "RoutePosition", "Version"]
       : type === "Referral"
         ? ["Status", "meals", "recipients", "Version"]

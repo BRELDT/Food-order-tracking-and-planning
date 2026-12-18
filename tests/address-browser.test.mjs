@@ -60,6 +60,7 @@ try {
   });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
+  await page.clock.setFixedTime("2026-11-06T17:00:00Z");
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("http://127.0.0.1:4175/");

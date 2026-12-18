@@ -1,4 +1,4 @@
-const MEALS_BACKEND_VERSION = "2026-11-14-recipient-management-v1";
+const MEALS_BACKEND_VERSION = "2026-12-18-archived-recipient-reuse";
 function include_(name) {
   return HtmlService.createHtmlOutputFromFile(name).getContent();
 }
@@ -53,7 +53,9 @@ function publicSubmissionReceipt_(submissionId) {
   // Possession of an unguessable submission UUID is required. Return only the
   // same minimal public receipt; never referral/recipient/contact information.
   const id = submissionId_(submissionId);
-  const s = load_(), record = s.SUBMISSIONS.find(r => r.SubmissionID === id);
+  const s = load_();
+  assertSubmissionNotDeleted_(s, id);
+  const record = s.SUBMISSIONS.find(r => r.SubmissionID === id);
   if (!record) return { receipt: null };
   const referral = submissionReferral_(s, record);
   if (referral.SubmittedByAdmin !== false) return { receipt: null };
@@ -96,7 +98,7 @@ function json_(data) {
 function adminCall(action, p) {
   return safeBoundary_(() => {
     const auth = requireAdmin_();
-    return adminDispatch_(action, p, { ...auth, recheck: admin_, passwordMaps: true });
+    return adminDispatch_(action, p, { ...auth, recheck: admin_, addressTools: true });
   });
 }
 function adminDispatch_(action, p, auth) {
@@ -106,7 +108,7 @@ function adminDispatch_(action, p, auth) {
   )
     fail_("INVALID", "The request is too large.");
   if (action === "addressConfig")
-    return auth.passwordMaps ? addressFeatures_() : { autocomplete: false, validation: false };
+    return auth.addressTools ? addressFeatures_() : { autocomplete: false, validation: false };
   if (action === "addressSuggestions") return addressSuggestions_(p);
   if (action === "addressPreview") return addressPreview_(p);
   if (action === "publicFormLink") return publicFormLink_();
@@ -120,6 +122,8 @@ function adminDispatch_(action, p, auth) {
     return auth.state.EVENTS.slice().sort((a, b) =>
       a.DeliveryDate.localeCompare(b.DeliveryDate),
     );
+  if (action === "archivedRecipients") return archivedRecipients_(auth.state, p);
+  if (action === "previewArchivedCopy") return archiveCopyPreview_(archiveCopyPlan_(auth.state, p));
   if (action === "dashboard") return dashboard_(auth.state, p);
   if (action === "route") return route_(auth.state, id_(p.eventId));
   if (action === "deliveryPdf") return deliveryPdf_(auth.state, p);
@@ -144,6 +148,8 @@ function adminDispatch_(action, p, auth) {
         return manualAddressReview_(s, p, admin);
       case "saveEvent":
         return eventWrite_(s, p, admin);
+      case "copyArchivedRecipients":
+        return copyArchivedRecipients_(s, p, admin);
       case "archive":
         return archiveWrite_(s, p, admin);
       case "statuses":
