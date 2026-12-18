@@ -11,19 +11,18 @@ function similarAddress_(a, b) {
   const common = [...first].filter((x) => second.has(x)).length;
   return common / Math.max(first.size, second.size) >= 0.85;
 }
+// Read the complete unit token before address normalization removes hyphens.
+function duplicateUnit_(value) {
+  const match = String(value || "").match(/(?:\b(?:unit|apt\.?|apartment|suite)\s*|#\s*)([a-z0-9]+(?:[-/][a-z0-9]+)*)/i);
+  return match ? match[1].toLowerCase() : "";
+}
 function duplicateMatches_(a, b) {
   if (a.RecipientID === b.RecipientID || a.EventID !== b.EventID) return false;
   const address = addressKey_(a.Address),
     other = addressKey_(b.Address);
   const name = normalize_(a.RecipientName) === normalize_(b.RecipientName);
   const phone = phoneKey_(a.Phone);
-  // Read the complete unit token before address normalization removes hyphens.
-  // Otherwise QA-1 and QA-2 both become unit "qa" in the fuzzy comparison.
-  const unit = (value) => {
-    const match = String(value || "").match(/(?:\b(?:unit|apt\.?|apartment|suite)\s*|#\s*)([a-z0-9]+(?:[-/][a-z0-9]+)*)/i);
-    return match ? normalize_(match[1]) : "";
-  };
-  const unitsMatch = unit(a.Address) === unit(b.Address);
+  const unitsMatch = normalize_(duplicateUnit_(a.Address)) === normalize_(duplicateUnit_(b.Address));
   return Boolean(
     (address && unitsMatch && similarAddress_(address, other)) ||
     (name && phone && phone === phoneKey_(b.Phone)),

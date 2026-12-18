@@ -212,6 +212,10 @@
     )
       $("adminEvents").value = preferred;
     await refresh();
+    if (view === "archivedRecipientsView") {
+      archiveEventOptions();
+      await loadArchivedRecipients(true);
+    }
   }
   async function refresh() {
     clearDeliveryPdf();
@@ -220,6 +224,7 @@
       dashboard = null;
       route = null;
       metric($("metrics"), []);
+      $("rejectedCards").replaceChildren();
       $("requestCards").replaceChildren(
         el("p", "No events available. Create an event to get started."),
       );
@@ -309,19 +314,15 @@
     await rpc("statuses", { recipients, status, reason });
     await refresh();
   }
-  async function permanentlyDelete(r) {
-    if (!confirm("Permanently delete the rejected request for " + r.RecipientName +
-      "? This cannot be undone.")) return;
-    await rpc("deleteRejectedRecipient", { ...selectionFor(r), confirmed: true });
-    await refresh();
-  }
   function renderRequests() {
     const rows = dashboard.recipients.slice().sort((a, b) =>
       (a.Status === "Pending" ? 0 : 1) - (b.Status === "Pending" ? 0 : 1) ||
       a.SubmittedAt.localeCompare(b.SubmittedAt),
     );
     $("requestCards").replaceChildren();
-    if (!rows.length) $("requestCards").append(el("p", "No recipient requests yet."));
+    $("rejectedCards").replaceChildren();
+    if (!rows.some(r => r.Status !== "Rejected")) $("requestCards").append(el("p", "No recipient requests yet."));
+    if (!rows.some(r => r.Status === "Rejected")) $("rejectedCards").append(el("p", "No rejected recipients."));
     rows.forEach((r) => {
       const card = el("article", null, "request-card"), header = el("header");
       const check = el("input");
@@ -329,10 +330,11 @@
       check.dataset.recipientId = r.RecipientID;
       check.dataset.version = r.Version;
       check.dataset.status = r.Status;
-      check.disabled = readonly();
+      check.disabled = readonly() || r.Status === "Rejected";
       const label = el("label", null, "check-label");
       label.append(check, el("span", "Select " + r.RecipientName));
-      header.append(label, el("span", r.Status, "badge"));
+      if (r.Status !== "Rejected") header.append(label);
+      header.append(el("span", r.Status, "badge"));
       card.append(
         header,
         el("h3", r.RecipientName),
@@ -349,7 +351,17 @@
         card.append(el("p", "Possible Duplicate — open View to see matching records.", "warning"));
       const actions = el("div", null, "actions");
       actions.append(button("View", () => openReferral(r, true), "secondary"));
-      if (!readonly()) {
+      if (!readonly() && r.Status === "Rejected") {
+        const restore = button("Restore Request", () => task(async () => {
+          if (confirm("Restore this recipient to Pending and reserve " + r.MealCount + " meal(s)?"))
+            await changeStatus([selectionFor(r)], "Pending");
+        }), "secondary");
+        restore.disabled = dashboard.event.Status === "Closed";
+        actions.append(restore);
+        if (dashboard.canDeleteRejectedRecipient)
+          actions.append(button("Delete Permanently", () => openDeleteRejected(r), "danger"));
+      }
+      if (!readonly() && r.Status !== "Rejected") {
         actions.append(
           button("Edit", () => openReferral(r, false), "secondary"),
           button("Review Address with Google", () =>
@@ -362,13 +374,48 @@
             status === "Rejected" ? "danger" : "secondary",
           ));
         }
-        if (r.Status === "Rejected" && dashboard.canDeleteRejectedRecipient)
-          actions.append(button("Permanently Delete", () => task(() => permanentlyDelete(r)), "danger"));
       }
       card.append(actions);
-      $("requestCards").append(card);
+      $(r.Status === "Rejected" ? "rejectedCards" : "requestCards").append(card);
     });
   }
+  let deletingRejected = null;
+  function openDeleteRejected(r) {
+    if (busy) return;
+    deletingRejected = r;
+    $("deleteRejectedSummary").textContent = r.RecipientName + " · " + r.OrganizationName;
+    $("deleteRejectedForm").reset();
+    $("deleteRejectedMessage").textContent = "";
+    $("confirmDeleteRejected").disabled = true;
+    $("deleteRejectedDialog").showModal();
+  }
+  $("deleteRejectedConfirmation").addEventListener("input", (e) => {
+    $("confirmDeleteRejected").disabled = busy || e.target.value !== "DELETE";
+  });
+  $("deleteRejectedDialog").addEventListener("cancel", (e) => {
+    if (busy) e.preventDefault();
+  });
+  $("cancelDeleteRejected").addEventListener("click", () => {
+    if (!busy) $("deleteRejectedDialog").close();
+  });
+  $("deleteRejectedForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const r = deletingRejected;
+    const confirmation = $("deleteRejectedConfirmation").value;
+    if (busy || !r || confirmation !== "DELETE") return;
+    void task(async () => {
+      $("deleteRejectedMessage").textContent = "Deleting request…";
+      try {
+        await rpc("deleteRejectedRecipient", { ...selectionFor(r), confirmation });
+      } catch (error) {
+        if (!sessionClosed) $("deleteRejectedMessage").textContent = error.message;
+        return;
+      }
+      $("deleteRejectedDialog").close();
+      deletingRejected = null;
+      await refresh();
+    }, e.submitter);
+  });
   function field(label, name, value, type = "text", max = 1000) {
     const wrap = el("label", label),
       input = el(type === "textarea" ? "textarea" : "input");
@@ -826,18 +873,194 @@
       ),
     );
   }
+  let archiveData = null, archiveReview = null, archivePending = null, archiveBusy = false;
+  const archiveSelection = new Set();
+  const archiveIssue = {
+    copied: "Already copied into this event",
+    duplicate: "Already in the destination or selected in this batch",
+    possible: "Possible duplicate. Check whether these are different recipients.",
+  };
+  function archiveEventOptions() {
+    const set = (id, choices, placeholder, fallback = "") => {
+      const select = $(id), current = select.value;
+      const opt = (value, label) => Object.assign(el("option", label), { value });
+      select.replaceChildren(opt("", placeholder), ...choices.map(e =>
+        opt(e.EventID, e.EventName + " · " + e.DeliveryDate)));
+      if (choices.some(e => e.EventID === current)) select.value = current;
+      else if (choices.some(e => e.EventID === fallback)) select.value = fallback;
+    };
+    set("archiveCopySource", events.filter(e => e.Archived === true), "Choose an archived event");
+    set("archiveCopyTarget", events.filter(e => e.Archived !== true && e.Status !== "Completed"),
+      "Choose a destination event", $("adminEvents").value);
+  }
+  const archiveParameters = () => ({
+    sourceEventId: $("archiveCopySource").value, targetEventId: $("archiveCopyTarget").value,
+  });
+  const archiveEligible = r => r.duplicate !== "copied" && r.duplicate !== "duplicate";
+  function archiveBatch() {
+    return archiveData?.recipients.filter(r => archiveSelection.has(r.recipientId))
+      .slice(0, archiveData.limit) || [];
+  }
+  function updateArchiveControls() {
+    if (sessionClosed) return;
+    const batch = archiveBatch();
+    const meals = batch.reduce((total, r) => total + r.meals, 0);
+    const blocked = archiveBusy || Boolean(archivePending);
+    $("archiveCopySource").disabled = blocked;
+    $("archiveCopyTarget").disabled = blocked;
+    $("archiveSelectAll").disabled = blocked || !archiveData?.recipients.some(archiveEligible);
+    $("archiveClear").disabled = blocked || !archiveSelection.size;
+    $("archiveReview").disabled = blocked || !batch.length;
+    $("archiveRecipientCards").querySelectorAll("input").forEach(check => {
+      check.disabled = blocked || check.dataset.ineligible === "true";
+    });
+    $("archiveTotals").textContent = archiveData
+      ? archiveSelection.size + " selected · " + batch.length + " in this batch · " + meals +
+        " meals selected for this batch · " + archiveData.available + " meals available" +
+        (archiveSelection.size > batch.length ? ". Review each additional batch separately." : "")
+      : "Choose an archived event and a destination to see recipients.";
+  }
+  function renderArchivedRecipients() {
+    if (sessionClosed) return;
+    const list = $("archiveRecipientCards");
+    list.replaceChildren();
+    const rows = archiveData?.recipients || [];
+    if (archiveData && !rows.length) list.append(el("p", "This archived event has no approved recipients."));
+    for (const r of rows) {
+      const check = Object.assign(el("input"), { type: "checkbox", checked: archiveSelection.has(r.recipientId) });
+      check.dataset.ineligible = String(!archiveEligible(r));
+      check.addEventListener("change", () => {
+        if (check.checked) archiveSelection.add(r.recipientId);
+        else archiveSelection.delete(r.recipientId);
+        updateArchiveControls();
+      });
+      const label = el("label", null, "check-label");
+      label.append(check, el("span", r.name));
+      const card = el("article", null, "request-card");
+      card.append(label, el("p", r.address), el("p", r.meals + " meals · " + r.organization),
+        el("p", (r.review.status === "Confirmed" ? "Google-verified" : r.review.status) +
+          (r.review.verifiedAt ? " · " + r.review.verifiedAt.slice(0, 10) : "")));
+      if (r.phone) card.append(el("p", "Phone " + r.phone));
+      if (r.dietaryRestrictions) card.append(el("p", "Dietary restrictions " + r.dietaryRestrictions));
+      if (r.doorPreference) card.append(el("p", "Door preference " + r.doorPreference));
+      if (r.deliveryInstructions) card.append(el("p", "Delivery instructions " + r.deliveryInstructions));
+      if (r.duplicate) card.append(el("p", archiveIssue[r.duplicate], "warning"));
+      list.append(card);
+    }
+    updateArchiveControls();
+  }
+  async function loadArchivedRecipients(keepSelection = false) {
+    if (!keepSelection) archiveSelection.clear();
+    archiveData = null;
+    renderArchivedRecipients();
+    const p = archiveParameters();
+    if (!p.sourceEventId || !p.targetEventId) return;
+    archiveBusy = true;
+    updateArchiveControls();
+    try {
+      archiveData = await rpc("archivedRecipients", p);
+      const eligible = new Set(archiveData.recipients.filter(archiveEligible).map(r => r.recipientId));
+      for (const id of archiveSelection) if (!eligible.has(id)) archiveSelection.delete(id);
+    } finally {
+      archiveBusy = false;
+      renderArchivedRecipients();
+    }
+  }
+  for (const id of ["archiveCopySource", "archiveCopyTarget"]) {
+    $(id).addEventListener("change", () => task(async () => {
+      $("archiveResult").textContent = "";
+      await loadArchivedRecipients();
+    }));
+  }
+  $("archiveSelectAll").addEventListener("click", () => {
+    for (const r of archiveData.recipients) if (archiveEligible(r)) archiveSelection.add(r.recipientId);
+    renderArchivedRecipients();
+  });
+  $("archiveClear").addEventListener("click", () => {
+    archiveSelection.clear();
+    renderArchivedRecipients();
+  });
+  $("archiveReview").addEventListener("click", () => task(async () => {
+    const payload = { ...archiveParameters(), recipientIds: archiveBatch().map(r => r.recipientId) };
+    if (!payload.recipientIds.length) return;
+    archiveBusy = true;
+    updateArchiveControls();
+    try {
+      const preview = await rpc("previewArchivedCopy", payload);
+      archiveReview = { ...payload, reviewToken: preview.reviewToken };
+      const dest = $("archiveCopyTarget").selectedOptions[0].textContent;
+      const count = preview.recipients + (preview.recipients === 1 ? " recipient" : " recipients");
+      $("archiveConfirmTotals").textContent = count + " · " +
+        preview.meals + " meals · " + preview.available + " meals available · " + dest;
+      $("archiveConfirmWarnings").replaceChildren(
+        ...preview.skipped.map(r => el("li", r.name + " — " + archiveIssue[r.reason])),
+        ...preview.warnings.map(r => el("li", r.name + " — " + archiveIssue.possible)),
+      );
+      const fits = preview.meals <= preview.available;
+      $("archiveConfirmMessage").textContent = fits ? "" : "Capacity is insufficient. Go back and remove recipients.";
+      $("archiveCopy").textContent = "Confirm Copy";
+      $("archiveCopy").disabled = !fits || !preview.recipients;
+      $("archiveConfirmDialog").showModal();
+    } finally {
+      archiveBusy = false;
+      updateArchiveControls();
+    }
+  }));
+  $("archiveConfirmDialog").addEventListener("cancel", event => {
+    if (archiveBusy || archivePending) event.preventDefault();
+  });
+  $("archiveCancel").addEventListener("click", () => $("archiveConfirmDialog").close());
+  $("archiveCopy").addEventListener("click", () => task(async () => {
+    if (!archiveReview) return;
+    archivePending ||= { ...archiveReview, batchId: crypto.randomUUID() };
+    archiveBusy = true;
+    updateArchiveControls();
+    $("archiveCancel").disabled = true;
+    $("archiveConfirmMessage").textContent = "Copying recipients…";
+    try {
+      const result = await rpc("copyArchivedRecipients", archivePending);
+      for (const id of archivePending.recipientIds) archiveSelection.delete(id);
+      archivePending = archiveReview = null;
+      $("archiveConfirmDialog").close();
+      $("archiveResult").textContent = result.recipientsCopied + " copied · " + result.skipped.length +
+        " skipped · " + result.unsuccessful + " unsuccessful · " + result.mealsReserved +
+        " meals reserved. Review the new Pending requests in the destination event.";
+      await loadArchivedRecipients(true);
+      if ($("adminEvents").value === result.eventId) await refresh();
+    } catch (error) {
+      if (sessionClosed) return;
+      if (!archivePending) throw error;
+      if (["CAPACITY", "CONFLICT", "INVALID", "READ_ONLY", "NOT_FOUND"].includes(error.code)) {
+        $("archiveConfirmMessage").textContent = error.message + " " + archivePending.recipientIds.length +
+          " unsuccessful. No recipients were copied.";
+        archivePending = archiveReview = null;
+        $("archiveCopy").disabled = true;
+      } else {
+        $("archiveConfirmMessage").textContent = "Copy status is unknown. Retry this batch to check its result.";
+        $("archiveCopy").textContent = "Retry Copy";
+      }
+    } finally {
+      archiveBusy = false;
+      $("archiveCancel").disabled = Boolean(archivePending);
+      updateArchiveControls();
+    }
+  }));
   document.querySelectorAll("[data-view]").forEach((b) =>
     b.addEventListener("click", () =>
       task(async () => {
         view = b.dataset.view;
         if (view !== "routeView") clearDeliveryPdf();
-        ["requestsView", "routeView", "settingsView", "reportsView"].forEach(
+        ["requestsView", "rejectedView", "archivedRecipientsView", "routeView", "settingsView", "reportsView"].forEach(
           (id) => ($(id).hidden = id !== view),
         );
         document
           .querySelectorAll("[data-view]")
           .forEach((x) => x.setAttribute("aria-selected", String(x === b)));
         if (view === "reportsView") await reports();
+        if (view === "archivedRecipientsView") {
+          archiveEventOptions();
+          await loadArchivedRecipients(true);
+        }
       }),
     ),
   );
@@ -1087,6 +1310,14 @@
     sessionClosed = true;
     sessionToken = "";
     forgetPasswordSession();
+    archiveData = archiveReview = archivePending = null;
+    archiveSelection.clear();
+    $("archiveConfirmWarnings").replaceChildren();
+    $("archiveConfirmTotals").textContent = "";
+    $("archiveConfirmDialog").close();
+    deletingRejected = null;
+    $("deleteRejectedSummary").textContent = "";
+    $("deleteRejectedDialog").close();
     clearDeliveryPdf();
     for (const dialog of document.querySelectorAll("dialog.address-check"))
       dialog.dispatchEvent(new Event("cancel", { cancelable: true }));

@@ -58,6 +58,7 @@ try {
     }),
     publicPage = await desktop.newPage(),
     admin = await desktop.newPage();
+  await publicPage.clock.setFixedTime("2026-11-06T17:00:00Z");
   const errors = [];
   for (const p of [publicPage, admin])
     p.on("pageerror", (e) => errors.push(e.message));
@@ -380,6 +381,7 @@ try {
     }),
     phonePublic = await mobile.newPage(),
     phoneAdmin = await mobile.newPage();
+  await phonePublic.clock.setFixedTime("2026-11-06T17:00:00Z");
   for (const p of [phonePublic, phoneAdmin])
     p.on("pageerror", (e) => errors.push(e.message));
   await check(
@@ -447,13 +449,16 @@ try {
     await phoneAdmin.locator("#closeReferral").tap();
     phoneAdmin.once("dialog", dialog => dialog.accept("Synthetic phone rejection"));
     await target.getByRole("button", { name: "Reject", exact: true }).tap();
+    await phoneAdmin.getByRole("button", { name: "Rejected Requests", exact: true }).tap();
     await target.getByText("Rejection reason: Synthetic phone rejection").waitFor();
     assert.match(await phoneAdmin.locator("#metrics").textContent(), /Approved Recipients: 3/);
     await phoneAdmin.getByRole("button", { name: "Delivery Route", exact: true }).tap();
     await phoneAdmin.waitForFunction(() => document.querySelectorAll("#routeStops .stop").length === 3);
     assert.equal(await phoneAdmin.locator("#routeStops").getByText(heading, { exact: false }).count(), 0);
+    await phoneAdmin.getByRole("button", { name: "Rejected Requests", exact: true }).tap();
+    phoneAdmin.once("dialog", dialog => dialog.accept());
+    await target.getByRole("button", { name: "Restore Request", exact: true }).tap();
     await phoneAdmin.getByRole("button", { name: "Requests", exact: true }).tap();
-    await target.getByRole("button", { name: "Return to Pending", exact: true }).tap();
     await target.getByRole("button", { name: "Approve", exact: true }).tap();
     await phoneAdmin.waitForFunction(() => document.getElementById("metrics").textContent.includes("Approved Recipients: 4"));
     await phoneAdmin.screenshot({ path: ".artifacts/recipient-cards-phone.png", fullPage: true });
@@ -702,6 +707,82 @@ try {
     await page.waitForFunction(() => !document.getElementById("submitRequest").disabled);
     assert.equal(writes, 0);
     await page.close();
+  });
+  await check("Phone administrator copies a selection, retries a lost response and prints the approved route", async () => {
+    const call = async (action, payload) => {
+      const response = await phoneAdmin.request.post("http://127.0.0.1:4174/admin-rpc", { data: { action, payload } });
+      const result = await response.json();
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return result.data;
+    };
+    const event = { deliveryDate: "2026-12-25", capacity: 20, status: "Draft",
+      startAddress: "1 Synthetic Pickup Lane, Example City, VA 00000" };
+    const source = await call("saveEvent", { ...event, eventName: "Synthetic Thanksgiving Archive" });
+    const target = await call("saveEvent", { ...event, eventName: "Synthetic Christmas Destination" });
+    await call("createReferral", {
+      eventId: source.EventID, submissionId: crypto.randomUUID(),
+      organizationName: "Synthetic Archive Group", organizationEmail: "archive@example.test",
+      organizationPhone: "202-555-0100", recipients: [
+        { recipientName: "Copy This Recipient", address: "711 Synthetic Road Apt QA-1, Example City, VA 00000",
+          mealCount: 3, phone: "202-555-0105", dietaryRestrictions: "Synthetic allergy",
+          deliveryInstructions: "Ring the side bell" },
+        { recipientName: "Leave This Recipient", address: "711 Synthetic Road Apt QA-2, Example City, VA 00000", mealCount: 2 },
+      ],
+    });
+    const archivedRows = (await call("dashboard", { eventId: source.EventID })).recipients;
+    const selections = archivedRows.map(r => ({ recipientId: r.RecipientID, version: r.Version }));
+    await call("statuses", { status: "Approved", recipients: selections });
+    const reviewed = (await call("dashboard", { eventId: source.EventID })).recipients
+      .find(r => r.RecipientName === "Copy This Recipient");
+    await call("manualAddressReview", { entity: "recipient", recipientId: reviewed.RecipientID,
+      version: reviewed.Version, confirmed: true });
+    await call("manualAddressReview", { entity: "event", eventId: target.EventID,
+      version: target.Version, confirmed: true });
+    await call("archive", { eventId: source.EventID, version: source.Version, mode: "archive", confirmed: true });
+    await phoneAdmin.getByRole("button", { name: "Refresh", exact: true }).tap();
+    await phoneAdmin.getByRole("button", { name: "Archived Recipients", exact: true }).tap();
+    await phoneAdmin.getByLabel("Archived event", { exact: true }).selectOption(source.EventID);
+    await phoneAdmin.getByLabel("Destination event", { exact: true }).selectOption(target.EventID);
+    await phoneAdmin.getByText("Ring the side bell").waitFor();
+    assert.equal(await phoneAdmin.getByText("Dietary restrictions Synthetic allergy", { exact: true }).isVisible(), true);
+    assert.ok(await phoneAdmin.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await phoneAdmin.getByRole("button", { name: "Select All Eligible" }).tap();
+    assert.equal(await phoneAdmin.getByLabel("Copy This Recipient").isChecked(), true);
+    assert.equal(await phoneAdmin.getByLabel("Leave This Recipient").isChecked(), true);
+    await phoneAdmin.getByLabel("Leave This Recipient").uncheck();
+    await phoneAdmin.getByRole("button", { name: "Review Copy" }).tap();
+    await phoneAdmin.getByText("1 recipient · 3 meals · 20 meals available", { exact: false }).waitFor();
+
+    const batchIds = [];
+    await phoneAdmin.route("**/admin-rpc", async request => {
+      const data = request.request().postDataJSON();
+      if (data.action !== "copyArchivedRecipients") return request.fallback();
+      batchIds.push(data.payload.batchId);
+      if (batchIds.length !== 1) return request.fallback();
+      const response = await request.fetch();
+      assert.equal((await response.json()).ok, true);
+      await request.abort();
+    });
+    await phoneAdmin.getByRole("button", { name: "Confirm Copy", exact: true }).tap();
+    await phoneAdmin.getByRole("button", { name: "Retry Copy", exact: true }).tap();
+    await phoneAdmin.getByText("1 copied · 0 skipped · 0 unsuccessful", { exact: false }).waitFor();
+    await phoneAdmin.getByText("Already copied into this event", { exact: true }).waitFor();
+    assert.deepEqual(batchIds, [batchIds[0], batchIds[0]]);
+    await phoneAdmin.unroute("**/admin-rpc");
+
+    await phoneAdmin.selectOption("#adminEvents", target.EventID);
+    await phoneAdmin.getByRole("button", { name: "Requests", exact: true }).tap();
+    const row = phoneAdmin.locator("#requestCards .request-card").filter({ hasText: "Copy This Recipient" });
+    await row.getByRole("button", { name: "Approve", exact: true }).tap();
+    await phoneAdmin.getByRole("button", { name: "Delivery Route", exact: true }).tap();
+    await phoneAdmin.getByRole("button", { name: "Save Manual Order", exact: true }).tap();
+    await phoneAdmin.locator("#printRoute").tap();
+    await phoneAdmin.getByRole("link", { name: "Download PDF", exact: true }).waitFor();
+    const route = await call("route", { eventId: target.EventID });
+    assert.equal(route.stops.length, 1);
+    assert.equal(route.stops[0].addressStatus, "Manually Reviewed");
+    assert.equal(route.totalMeals, 3);
+    assert.equal(route.isFinal, true);
   });
   await check("No browser script errors", async () => {
     assert.deepEqual(errors, []);

@@ -1100,7 +1100,7 @@ test("permanent deletion checks opt-in, admin, confirmation, version and rejecti
   const onlyReceipt = ok(h.public(only));
   const rows = h.get("RECIPIENTS"), target = rows[1];
   const action = "deleteRejectedRecipient";
-  const deletion = { ...selection(target), confirmed: true };
+  const deletion = { ...selection(target), confirmation: "DELETE" };
   code(h.admin(action, deletion), "FORBIDDEN");
   h.props.MEALS_RECIPIENT_DELETION_ENABLED = "true";
   code(h.admin(action, deletion), "INVALID");
@@ -1111,7 +1111,7 @@ test("permanent deletion checks opt-in, admin, confirmation, version and rejecti
   code(h.admin(action, deletion), "CONFLICT");
   const current = h.get("RECIPIENTS")[1], audit = JSON.stringify(h.get("AUDITLOG"));
   deletion.version = current.Version;
-  code(h.admin(action, { ...deletion, confirmed: false }), "CONFIRM");
+  code(h.admin(action, { ...deletion, confirmation: "delete" }), "CONFIRM");
   const before = h.snapshot();
   h.failNext();
   code(h.admin(action, deletion), "UNAVAILABLE");
@@ -1128,7 +1128,7 @@ test("permanent deletion checks opt-in, admin, confirmation, version and rejecti
   assert.equal(JSON.stringify(h.get("REFERRALS")), parents);
   assert.equal(JSON.stringify(h.get("SUBMISSIONS")), receipts);
   assert.deepEqual(ok(h.public(form)), receipt);
-  ok(h.admin(action, { ...selection(remaining.at(-1)), confirmed: true }));
+  ok(h.admin(action, { ...selection(remaining.at(-1)), confirmation: "DELETE" }));
   assert.deepEqual(ok(h.public(only)), onlyReceipt);
   const recovered = JSON.parse(h.ctx.doGet({ parameter: { action: "submissionReceipt", submissionId: only.submissionId } }).text);
   assert.deepEqual(ok(recovered).receipt, onlyReceipt);
@@ -1136,4 +1136,177 @@ test("permanent deletion checks opt-in, admin, confirmation, version and rejecti
   assert.equal(d.submittedRecipients, 5);
   assert.equal(d.recipients.length, 3);
   assert.equal(d.reserved, 6);
+});
+
+function archiveFixture({ meals = [2, 3, 1, 5], capacity = 20, rejectLast = true } = {}) {
+  const h = harness();
+  const source = createEvent(h, 500), target = createEvent(h, capacity);
+  const form = payload(source.EventID, meals);
+  form.recipients[0].notes = "Source event only";
+  const { referralId } = ok(h.admin("createReferral", form));
+  ok(approve(h, [referralId]));
+  if (rejectLast) ok(h.admin("statuses", {
+    status: "Rejected", recipients: [selection(h.get("RECIPIENTS").at(-1))],
+  }));
+  const verifiedAt = "2026-11-26T12:15:00.000Z";
+  h.seed(s => {
+    s.EVENTS.find(e => e.EventID === target.EventID).StartAddressStatus = "Manually Reviewed";
+    s.REFERRALS[0].Status = "Approved";
+    Object.assign(s.RECIPIENTS[0], { Status: "", AddressStatus: "Confirmed", VerifiedAt: verifiedAt, RoutePosition: 2 });
+    Object.assign(s.RECIPIENTS[1], { AddressStatus: "Manually Reviewed", VerifiedAt: verifiedAt, RoutePosition: 1 });
+  });
+  ok(h.admin("archive", { eventId: source.EventID, version: source.Version, confirmed: true, mode: "archive" }));
+  return { h, source, target, verifiedAt, p: { sourceEventId: source.EventID, targetEventId: target.EventID } };
+}
+
+function copyRequest(h, p, recipientIds) {
+  const params = { ...p, recipientIds };
+  const preview = ok(h.admin("previewArchivedCopy", params));
+  return { preview, params: { ...params, reviewToken: preview.reviewToken, batchId: crypto.randomUUID() } };
+}
+
+test("archive copy uses effective approval, preserves review and delivery data, and passes route and PDF checks", () => {
+  const { h, source, target, verifiedAt, p } = archiveFixture();
+  const history = name => JSON.stringify(h.get(name).filter(r => r.EventID === source.EventID));
+  const saved = ["EVENTS", "REFERRALS", "RECIPIENTS"].map(history);
+  const rows = ok(h.admin("archivedRecipients", p)).recipients;
+  assert.equal(rows.length, 3);
+  const reviewed = rows.filter(r => r.review.status !== "Needs Review");
+  const unreviewed = rows.find(r => r.review.status === "Needs Review");
+  const { preview, params } = copyRequest(h, p, reviewed.map(r => r.recipientId));
+  assert.equal(preview.recipients, 2);
+  assert.equal(preview.meals, 5);
+  const priorWrites = h.state.batchCalls;
+  const batch = ok(h.admin("copyArchivedRecipients", params));
+  assert.equal(h.state.batchCalls, priorWrites + 1);
+  assert.deepEqual(ok(h.admin("copyArchivedRecipients", params)), batch);
+  assert.equal(h.state.batchCalls, priorWrites + 1);
+  assert.equal(batch.recipientsCopied, 2);
+  assert.equal(batch.mealsReserved, 5);
+  assert.deepEqual(["EVENTS", "REFERRALS", "RECIPIENTS"].map(history), saved);
+
+  const copied = () => h.get("RECIPIENTS").filter(r => r.EventID === target.EventID);
+  const parents = h.get("REFERRALS").filter(r => r.EventID === target.EventID);
+  assert.equal(parents.length, 1);
+  assert.equal(parents[0].OrganizationEmail, "outreach@example.test");
+  assert.equal(parents[0].Status, "Pending");
+  assert.equal(parents[0].OriginalRequestedMeals, 5);
+  for (const [i, row] of copied().entries()) {
+    const origin = reviewed[i];
+    assert.notEqual(row.RecipientID, origin.recipientId);
+    assert.equal(row.ReferralID, parents[0].ReferralID);
+    assert.equal(row.Status, "Pending");
+    assert.equal(row.Notes, "");
+    assert.equal(row.RoutePosition, "");
+    assert.equal(row.Phone, origin.phone);
+    assert.equal(row.DietaryRestrictions, origin.dietaryRestrictions);
+    assert.equal(row.DeliveryInstructions, origin.deliveryInstructions);
+    assert.equal(row.VerifiedAt, verifiedAt);
+    assert.equal(row.AddressStatus, origin.review.status);
+  }
+  const audit = h.get("AUDITLOG").find(a => a.Action === "Archived Recipients Copied");
+  const historyCopy = JSON.parse(audit.NewValue);
+  assert.equal(historyCopy.sourceEventId, source.EventID);
+  assert.deepEqual(historyCopy.copies.map(copy => copy.review.verifiedAt), [verifiedAt, verifiedAt]);
+  assert.ok(!audit.NewValue.includes("Synthetic Test Lane"));
+
+  const dashboard = () => ok(h.admin("dashboard", { eventId: target.EventID }));
+  assert.equal(dashboard().reserved, 5);
+  assert.equal(dashboard().pendingRecipients, 2);
+  ok(approve(h, [parents[0].ReferralID]));
+  assert.equal(dashboard().approvedMeals, 5);
+  assert.equal(ok(h.admin("reports", { eventId: target.EventID })).totals.currentlyReservedMeals, 5);
+  const route = () => ok(h.admin("route", { eventId: target.EventID }));
+  assert.deepEqual(route().unresolved, []);
+  const routeVersion = route().version;
+  code(h.admin("deliveryPdf", { eventId: target.EventID, routeVersion }), "CONFLICT");
+  ok(h.admin("reorder", { eventId: target.EventID, routeVersion, recipientIds: route().stops.map(r => r.recipientId) }));
+  assert.ok(route().isFinal);
+  let printed;
+  h.state.convertPdf = html => {
+    printed = html;
+    return Buffer.from("%PDF-1.7\nSynthetic document");
+  };
+  ok(h.admin("deliveryPdf", { eventId: target.EventID, routeVersion: route().version }));
+  assert.match(printed, /Synthetic instruction/);
+  assert.doesNotMatch(printed, /Synthetic Outreach|Source event only/);
+
+  const unverified = copyRequest(h, p, [unreviewed.recipientId]);
+  ok(h.admin("copyArchivedRecipients", unverified.params));
+  assert.equal(copied().at(-1).AddressStatus, "Needs Review");
+  assert.equal(copied().at(-1).VerifiedAt, "");
+  assert.equal(h.state.apiCalls, 0);
+
+  const changed = editPayload(h, parents[0].ReferralID);
+  ok(h.admin("editRecipient", { ...changed }));
+  assert.equal(copied()[0].VerifiedAt, verifiedAt);
+  ok(h.admin("editRecipient", { ...changed, version: copied()[0].Version, address: changed.address.replace(",", " Apt QA-2,") }));
+  assert.equal(copied()[0].AddressStatus, "Needs Review");
+  assert.equal(copied()[0].VerifiedAt, "");
+  assert.equal(route().unresolved.length, 1);
+});
+
+test("archive copy handles the 100-recipient limit, later batches and lost responses", () => {
+  const { h, source, target, p } = archiveFixture({ meals: Array(100).fill(1), capacity: 101, rejectLast: false });
+  ok(h.admin("archive", { eventId: source.EventID, version: source.Version + 1, confirmed: true, mode: "reopen" }));
+  const form = payload(source.EventID, [1]);
+  Object.assign(form.recipients[0], { recipientName: "Extra Synthetic", address: "980 Different Road, Example City, VA 00000" });
+  const other = ok(h.admin("createReferral", form));
+  ok(approve(h, [other.referralId]));
+  ok(h.admin("archive", { eventId: source.EventID, version: source.Version + 2, confirmed: true, mode: "archive" }));
+  const ids = ok(h.admin("archivedRecipients", p)).recipients.map(r => r.recipientId);
+  code(h.admin("previewArchivedCopy", { ...p, recipientIds: ids }), "INVALID");
+  const batch = copyRequest(h, p, ids.slice(0, 100)).params;
+  const before = h.snapshot();
+  h.failNext();
+  code(h.admin("copyArchivedRecipients", batch), "UNAVAILABLE");
+  assert.equal(h.snapshot(), before);
+  assert.equal(ok(h.admin("copyArchivedRecipients", batch)).recipientsCopied, 100);
+  assert.equal(ok(h.admin("copyArchivedRecipients", batch)).recipientsCopied, 100);
+  const next = copyRequest(h, p, ids.slice(99));
+  assert.equal(next.preview.recipients, 1);
+  assert.equal(next.preview.skipped[0].reason, "copied");
+  ok(h.admin("copyArchivedRecipients", next.params));
+  assert.equal(ok(h.admin("dashboard", { eventId: target.EventID })).available, 0);
+  const rerun = copyRequest(h, p, ids.slice(0, 2));
+  assert.equal(ok(h.admin("copyArchivedRecipients", rerun.params)).recipientsCopied, 0);
+});
+
+test("archive copy warns for households, distinguishes units, and rejects stale capacity or unauthorized writes", () => {
+  const { h, target, p } = archiveFixture({ capacity: 7 });
+  const old = ok(h.admin("archivedRecipients", p)).recipients;
+  const origin = old[0];
+  const form = payload(target.EventID, [1, 1, 1]);
+  Object.assign(form.recipients[0], { recipientName: origin.name, address: origin.address });
+  Object.assign(form.recipients[1], { recipientName: "Different Household Member", address: old[1].address });
+  Object.assign(form.recipients[2], { recipientName: old[2].name, address: old[2].address.replace(",", " Apt QA-2,") });
+  ok(h.admin("createReferral", form));
+  const list = ok(h.admin("archivedRecipients", p)).recipients;
+  assert.deepEqual(list.map(r => r.duplicate), ["duplicate", "possible", ""]);
+  const batch = copyRequest(h, p, list.map(r => r.recipientId));
+  assert.equal(batch.preview.skipped.length, 1);
+  assert.equal(batch.preview.warnings.length, 1);
+  assert.equal(batch.preview.meals, 4);
+  assert.equal(batch.preview.available, 4);
+  const before = h.snapshot();
+  h.state.active = h.state.effective = "other@example.test";
+  code(h.admin("archivedRecipients", p), "FORBIDDEN");
+  code(h.admin("copyArchivedRecipients", batch.params), "FORBIDDEN");
+  h.state.active = h.state.effective = "admin-one@example.test";
+  const adapter = h.ctx.LockService.getScriptLock;
+  h.ctx.LockService.getScriptLock = () => ({ tryLock: () => false });
+  code(h.admin("copyArchivedRecipients", batch.params), "BUSY");
+  h.ctx.LockService.getScriptLock = adapter;
+  assert.equal(h.snapshot(), before);
+  const intervening = payload(target.EventID, [1]);
+  Object.assign(intervening.recipients[0], { recipientName: "Another Synthetic", address: "980 Unrelated Road, Example City, VA 00000" });
+  ok(h.admin("createReferral", intervening));
+  const changed = h.snapshot();
+  code(h.admin("copyArchivedRecipients", batch.params), "CAPACITY");
+  assert.equal(h.snapshot(), changed);
+  const reduced = copyRequest(h, p, [list[2].recipientId]);
+  const concurrent = copyRequest(h, p, [list[2].recipientId]).params;
+  assert.equal(ok(h.admin("copyArchivedRecipients", reduced.params)).recipientsCopied, 1);
+  code(h.admin("copyArchivedRecipients", concurrent), "CONFLICT");
+  code(h.admin("copyArchivedRecipients", { ...reduced.params, recipientIds: [list[1].recipientId] }), "IDEMPOTENCY");
 });

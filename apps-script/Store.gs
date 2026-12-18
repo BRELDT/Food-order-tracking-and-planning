@@ -172,15 +172,35 @@ function recipientRequests_(s, eventId) {
     return [{ row, parent, status: row.Status || parent.Status }];
   });
 }
+// Owner-reviewed October 2026 test records. Keep the original rows and exclude
+// these exact IDs from dashboard diagnostics for this spreadsheet only.
+const REVIEWED_TEST_RECIPIENTS_ = new Set([
+  "71dd7c2941294559fe097e507f288615cadfec6df2d6ef878991b51c11b1f153",
+  "00ec39b064af0bb5082a14ac1606db0da87984db2355bd57c82561dbd5e7360a",
+  "501202da92aacfb7451d50628ef78f1e3dd43dc4aad8dfed31b2727bf99c5526",
+  "f0cd343906ba68f3037fc12371a9146615778901765a51fa39f7177c93580bc5",
+  "c70a9a23c559cd4812731c59f235488ee8b01e4937e85538b6e98ade5cccccfb",
+  "1f3a861fe92e03da14219e945d4e3b101a4e7aa8358e6a00a5b2f2c5ecaa9fa9",
+]);
+const REVIEWED_TEST_SUBMISSIONS_ = new Set([
+  "fd0d904621b5957c1676650adbda63d76c0b3f54b5a841e17db7956222cab26e",
+  "c55cf665ff536b75335c9883e8421088a70a365b9000bc4b602035744df024c7",
+  "471266a833fcf86daced3ebffd7767bbc43ee52a00e9f006da8dd938d4fdffb9",
+]);
+
 function relationshipIssues_(s, eventIds) {
   const ids = new Set(eventIds);
   const linked = new Set(linkedRecipients_(s).map(r => r.RecipientID));
   const excluded = s.RECIPIENTS.filter(r => ids.has(r.EventID) && !linked.has(r.RecipientID));
   const affected = new Set(excluded.map(r => r.ReferralID));
+  const reviewedSheet = s._db && fingerprint_(s._db) === RESTRICTED_SHARED_SHEET_FINGERPRINT_;
+  const unreviewed = excluded.filter(r =>
+    !reviewedSheet || !REVIEWED_TEST_RECIPIENTS_.has(fingerprint_(r.RecipientID)));
   return {
-    recipientRecords: excluded.length,
-    mealQuantities: excluded.reduce((n, r) => n + (Number(r.MealCount) || 0), 0),
-    submissionRecords: s.SUBMISSIONS.filter(r => affected.has(r.ReferralID)).length,
+    recipientRecords: unreviewed.length,
+    mealQuantities: unreviewed.reduce((n, r) => n + (Number(r.MealCount) || 0), 0),
+    submissionRecords: s.SUBMISSIONS.filter(r => affected.has(r.ReferralID) &&
+      (!reviewedSheet || !REVIEWED_TEST_SUBMISSIONS_.has(fingerprint_(r.SubmissionID)))).length,
   };
 }
 function submissionReferral_(s, record) {

@@ -167,12 +167,16 @@ function optimize_(p, a) {
   if (!project) fail_("CONFIG", "Route Optimization is not configured.");
   // Google-derived coordinates stay transient: never write them to Sheets or audit history.
   const pickup = addressLookup_(e.StartAddress);
-  const locations = stops.map((r) => addressLookup_(r.Address));
-  if (!pickup.confirmed || locations.some((x) => !x.confirmed))
-    fail_(
-      "ADDRESS_REVIEW",
-      "An address could not be reconfirmed. Review the addresses before routing.",
-    );
+  if (!pickup.confirmed)
+    fail_("ADDRESS_REVIEW", "Google could not reconfirm the pickup address. Review it in Event Settings before optimizing.");
+  const savedStops = new Map(route_(a.state, e.EventID).stops.map(stop => [stop.recipientId, stop.stop]));
+  const locations = stops.map(r => {
+    const location = addressLookup_(r.Address);
+    if (!location.confirmed)
+      fail_("ADDRESS_REVIEW", "Google could not reconfirm stop " +
+        savedStops.get(r.RecipientID) + " in the saved route. Refresh to see the saved stop numbers, then review that address in Requests.");
+    return location;
+  });
   // Route Optimization rejects nonzero timestamp nanos (millisecond fractions).
   const start = new Date(Math.floor(Date.now() / 1000) * 1000 + 60000),
     end = new Date(start.getTime() + 86400000);
